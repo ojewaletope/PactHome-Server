@@ -1,0 +1,8 @@
+# Secrets — .env holds DATABASE_URL
+.env
+.env.*
+!.env.example
+
+node_modules/
+npm-debug.log*
+.DS_Store
