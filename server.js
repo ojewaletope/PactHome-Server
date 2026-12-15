@@ -32,10 +32,14 @@ app.get("/api/stats", async (_req, res) => {
 /**
  * A press from a device.
  *
- * The id is generated on the watch, so this endpoint is safe to call twice:
- * ON CONFLICT DO NOTHING makes a re-send a no-op rather than a duplicate
- * episode. The response says which happened, so the watch knows the mark is
- * on the server and can stop retrying either way.
+ * The id is generated on the device, so this endpoint is safe to call twice.
+ * A repeat is not discarded, though: the phone sends a mark the moment the
+ * button is pressed and sends it again once the caregiver has added a label
+ * or a note, so a second POST for the same id merges the new detail in.
+ *
+ * Only label_id and signs can be changed that way. pressed_at, source and
+ * device_id stay as first written, because pressed_at is what every episode
+ * window is anchored to and a later message must never move it.
  */
 app.post("/api/marks", async (req, res) => {
   const b = req.body ?? {};
@@ -56,10 +60,13 @@ app.post("/api/marks", async (req, res) => {
   }
 
   const result = await pool.query(
-    `insert into episodes.marks
+    `insert into episodes.marks as m
          (mark_id, family_id, source, device_id, pressed_at, reported_lag, label_id, signs)
      values ($1, $2, $3, $4, to_timestamp($5::bigint / 1000.0), $6, $7, $8)
-     on conflict (mark_id) do nothing`,
+     on conflict (mark_id) do update set
+       label_id = coalesce(excluded.label_id, m.label_id),
+       signs    = coalesce(excluded.signs,    m.signs)
+     returning (xmax = 0) as inserted`,
     [
       b.mark_id,
       dev.rows[0].family_id,
@@ -72,10 +79,16 @@ app.post("/api/marks", async (req, res) => {
     ],
   );
 
+  // rowCount is always 1 now that a conflict updates rather than doing
+  // nothing. xmax is zero on a freshly inserted row and non-zero on one that
+  // was updated, which is the only way left to tell the two apart.
+  const inserted = result.rows[0]?.inserted === true;
+
   res.json({
     ok: true,
-    stored: result.rowCount === 1,
-    duplicate: result.rowCount === 0,
+    stored: inserted, // a mark the server had not seen before
+    updated: !inserted, // an existing mark that just gained a label or notes
+    duplicate: !inserted, // kept so the watch's existing handling still reads
   });
 });
 
