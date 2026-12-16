@@ -22,9 +22,10 @@ app.get("/api/stats", async (_req, res) => {
       (select count(*) from signals.uploads)   as uploads,
       (select count(*) from signals.samples)   as samples,
       (select max(recorded_at) from signals.samples) as latest_sample,
-      (select count(*) from signals.samples where eda_us is not null)         as with_eda,
-      (select count(*) from signals.samples where heart_rate_bpm is not null) as with_hr,
-      (select count(*) from signals.samples where skin_temp_c is not null)    as with_temp
+      (select count(*) from signals.eda)        as eda_rows,
+      (select count(*) from signals.heart_rate) as hr_rows,
+      (select count(*) from signals.skin_temp)  as temp_rows,
+      (select count(*) from signals.movement)   as movement_rows
   `);
   res.json(rows[0]);
 });
@@ -32,14 +33,13 @@ app.get("/api/stats", async (_req, res) => {
 /**
  * A press from a device.
  *
- * The id is generated on the device, so this endpoint is safe to call twice.
- * A repeat is not discarded, though: the phone sends a mark the moment the
- * button is pressed and sends it again once the caregiver has added a label
- * or a note, so a second POST for the same id merges the new detail in.
+ * The id is generated on the device, so a re-send is a no-op rather than a
+ * duplicate episode.
  *
- * Only label_id and signs can be changed that way. pressed_at, source and
- * device_id stay as first written, because pressed_at is what every episode
- * window is anchored to and a later message must never move it.
+ * A mark cannot be completed after it is written: episodes.marks carries an
+ * append-only trigger, so an attempt to fill in a label later raises rather
+ * than updating. The device must therefore send the label and signs in the
+ * first and only POST.
  */
 app.post("/api/marks", async (req, res) => {
   const b = req.body ?? {};
@@ -60,13 +60,10 @@ app.post("/api/marks", async (req, res) => {
   }
 
   const result = await pool.query(
-    `insert into episodes.marks as m
+    `insert into episodes.marks
          (mark_id, family_id, source, device_id, pressed_at, reported_lag, label_id, signs)
      values ($1, $2, $3, $4, to_timestamp($5::bigint / 1000.0), $6, $7, $8)
-     on conflict (mark_id) do update set
-       label_id = coalesce(excluded.label_id, m.label_id),
-       signs    = coalesce(excluded.signs,    m.signs)
-     returning (xmax = 0) as inserted`,
+     on conflict (mark_id) do nothing`,
     [
       b.mark_id,
       dev.rows[0].family_id,
@@ -79,30 +76,37 @@ app.post("/api/marks", async (req, res) => {
     ],
   );
 
-  // rowCount is always 1 now that a conflict updates rather than doing
-  // nothing. xmax is zero on a freshly inserted row and non-zero on one that
-  // was updated, which is the only way left to tell the two apart.
-  const inserted = result.rows[0]?.inserted === true;
-
   res.json({
     ok: true,
-    stored: inserted, // a mark the server had not seen before
-    updated: !inserted, // an existing mark that just gained a label or notes
-    duplicate: !inserted, // kept so the watch's existing handling still reads
+    stored: result.rowCount === 1,
+    duplicate: result.rowCount === 0,
   });
 });
 
 /**
- * A batch of per-second samples.
+ * A batch of per-second samples, fanned out to one table per stream.
  *
- * Idempotent twice over. signals.uploads has a UNIQUE sha256, so the same
- * batch arriving again is recognised and does no work; signals.samples is
- * keyed on (family_id, recorded_at), so overlapping batches cannot duplicate
- * a second. Both matter because the watch cannot tell a lost response from a
- * lost request, and retries rather than risk losing data.
+ * Each stream is written when it arrives, so a late EDA batch never touches a
+ * row that is already there. signals.samples is a view that joins the four by
+ * second; nothing in this file writes to it.
  *
- * The whole batch is one transaction: either the upload row and its samples
- * are both there, or neither is.
+ * Idempotent twice over. signals.uploads has a UNIQUE sha256, so the same batch
+ * arriving again does no work; each stream table is keyed on
+ * (family_id, recorded_at), so overlapping batches cannot duplicate a second.
+ * Both matter because the watch cannot tell a lost response from a lost
+ * request, and retries rather than risk losing data.
+ *
+ * Two things repeat in all four inserts and are deliberate:
+ *
+ *   floor(t / 1000.0)   the second is floored here as well as on the watch, so
+ *                       an older build cannot write a sub-second row that the
+ *                       view would then show as two rows for one second.
+ *
+ *   v is not null or    the status is kept even when the reading is null. EDA
+ *   s is not null       status -5 and HR status -3 are how the rollup detects
+ *                       off-wrist, and those rows usually carry no value at
+ *                       all. Filtering on the value alone would throw the wear
+ *                       signal away and score off-wrist time as valid.
  */
 app.post("/api/samples", async (req, res) => {
   const b = req.body ?? {};
@@ -145,62 +149,116 @@ app.post("/api/samples", async (req, res) => {
 
     if (up.rowCount === 0) {
       await client.query("commit");
-      return res.json({
-        ok: true,
-        duplicate: true,
-        received: b.rows.length,
-        inserted: 0,
-      });
+      return res.json({ ok: true, duplicate: true, received: b.rows.length });
     }
     const uploadId = up.rows[0].upload_id;
 
     const n = (v) => (v === undefined || v === null ? null : v);
     const i = (v) => (v === undefined || v === null ? null : Math.round(v));
 
-    const ins = await client.query(
-      `with incoming as (
-         select t, e, es, h, hs, sc, ss, m
-           from unnest($2::bigint[], $3::real[], $4::smallint[], $5::smallint[],
-                       $6::smallint[], $7::real[], $8::smallint[], $9::real[])
-                  as u(t, e, es, h, hs, sc, ss, m)
+    const at = b.rows.map((r) => r.recorded_at);
+    const eda = b.rows.map((r) => n(r.eda_us));
+    const edaS = b.rows.map((r) => i(r.eda_status));
+    const hr = b.rows.map((r) => i(r.heart_rate_bpm));
+    const hrS = b.rows.map((r) => i(r.hr_status));
+    const temp = b.rows.map((r) => n(r.skin_temp_c));
+    const tempS = b.rows.map((r) => i(r.skin_temp_status));
+    const move = b.rows.map((r) => n(r.movement_g));
+
+    const inserted = {};
+
+    inserted.eda = (
+      await client.query(
+        `with incoming as (
+         select floor(t / 1000.0) as sec, v, s
+           from unnest($2::bigint[], $3::real[], $4::smallint[]) as u(t, v, s)
+          where v is not null or s is not null
        ), merged as (
-         select t, max(e) e, max(es) es, max(h) h, max(hs) hs,
-                max(sc) sc, max(ss) ss, max(m) m
-           from incoming group by t
+         select distinct on (sec) sec, v, s from incoming order by sec
        )
-       insert into signals.samples as s
-           (family_id, recorded_at, eda_us, eda_status, heart_rate_bpm,
-            hr_status, skin_temp_c, skin_temp_status, movement_g, upload_id)
-       select $1, to_timestamp(t / 1000.0), e, es, h, hs, sc, ss, m, $10
-         from merged
-       on conflict (family_id, recorded_at) do update set
-         eda_us           = coalesce(s.eda_us,           excluded.eda_us),
-         eda_status       = coalesce(s.eda_status,       excluded.eda_status),
-         heart_rate_bpm   = coalesce(s.heart_rate_bpm,   excluded.heart_rate_bpm),
-         hr_status        = coalesce(s.hr_status,        excluded.hr_status),
-         skin_temp_c      = coalesce(s.skin_temp_c,      excluded.skin_temp_c),
-         skin_temp_status = coalesce(s.skin_temp_status, excluded.skin_temp_status),
-         movement_g       = coalesce(s.movement_g,       excluded.movement_g)`,
-      [
-        family,
-        b.rows.map((r) => r.recorded_at),
-        b.rows.map((r) => n(r.eda_us)),
-        b.rows.map((r) => i(r.eda_status)),
-        b.rows.map((r) => i(r.heart_rate_bpm)),
-        b.rows.map((r) => i(r.hr_status)),
-        b.rows.map((r) => n(r.skin_temp_c)),
-        b.rows.map((r) => i(r.skin_temp_status)),
-        b.rows.map((r) => n(r.movement_g)),
-        uploadId,
-      ],
-    );
+       insert into signals.eda (family_id, recorded_at, eda_us, eda_status, upload_id)
+       select $1, to_timestamp(sec), v, s, $5 from merged
+       on conflict (family_id, recorded_at) do nothing`,
+        [family, at, eda, edaS, uploadId],
+      )
+    ).rowCount;
+
+    inserted.heart_rate = (
+      await client.query(
+        `with incoming as (
+         select floor(t / 1000.0) as sec, v, s
+           from unnest($2::bigint[], $3::smallint[], $4::smallint[]) as u(t, v, s)
+          where v is not null or s is not null
+       ), merged as (
+         select distinct on (sec) sec, v, s from incoming order by sec
+       )
+       insert into signals.heart_rate (family_id, recorded_at, heart_rate_bpm, hr_status, upload_id)
+       select $1, to_timestamp(sec), v, s, $5 from merged
+       on conflict (family_id, recorded_at) do nothing`,
+        [family, at, hr, hrS, uploadId],
+      )
+    ).rowCount;
+
+    inserted.skin_temp = (
+      await client.query(
+        `with incoming as (
+         select floor(t / 1000.0) as sec, v, s
+           from unnest($2::bigint[], $3::real[], $4::smallint[]) as u(t, v, s)
+          where v is not null or s is not null
+       ), merged as (
+         select distinct on (sec) sec, v, s from incoming order by sec
+       )
+       insert into signals.skin_temp (family_id, recorded_at, skin_temp_c, skin_temp_status, upload_id)
+       select $1, to_timestamp(sec), v, s, $5 from merged
+       on conflict (family_id, recorded_at) do nothing`,
+        [family, at, temp, tempS, uploadId],
+      )
+    ).rowCount;
+
+    inserted.movement = (
+      await client.query(
+        `with incoming as (
+         select floor(t / 1000.0) as sec, v
+           from unnest($2::bigint[], $3::real[]) as u(t, v)
+          where v is not null
+       ), merged as (
+         select distinct on (sec) sec, v from incoming order by sec
+       )
+       insert into signals.movement (family_id, recorded_at, movement_g, upload_id)
+       select $1, to_timestamp(sec), v, $4 from merged
+       on conflict (family_id, recorded_at) do nothing`,
+        [family, at, move, uploadId],
+      )
+    ).rowCount;
+
+    // Off-body sensor changes, when the watch sends any: [{at, on_body}, ...]
+    if (Array.isArray(b.wear) && b.wear.length > 0) {
+      inserted.wear_events = (
+        await client.query(
+          `insert into signals.wear_events (family_id, at, on_body, upload_id)
+         select $1, to_timestamp(a::bigint / 1000.0), o, $4
+           from unnest($2::bigint[], $3::boolean[]) as u(a, o)
+         on conflict (family_id, at) do nothing`,
+          [
+            family,
+            b.wear.map((x) => x.at),
+            b.wear.map((x) => !!x.on_body),
+            uploadId,
+          ],
+        )
+      ).rowCount;
+    }
+
+    // Inside the transaction, so a batch either lands with its rollup rebuilt
+    // or not at all.
+    await client.query(`select signals.after_upload($1)`, [uploadId]);
 
     await client.query("commit");
     res.json({
       ok: true,
       upload_id: uploadId,
       received: b.rows.length,
-      inserted: ins.rowCount,
+      inserted,
     });
   } catch (e) {
     await client.query("rollback").catch(() => {});
