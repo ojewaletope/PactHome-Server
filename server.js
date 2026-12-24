@@ -25,9 +25,50 @@ app.get("/api/stats", async (_req, res) => {
       (select count(*) from signals.eda)        as eda_rows,
       (select count(*) from signals.heart_rate) as hr_rows,
       (select count(*) from signals.skin_temp)  as temp_rows,
-      (select count(*) from signals.movement)   as movement_rows
+      (select count(*) from signals.movement)   as movement_rows,
+      (select count(*) from signals.wear_events)    as wear_events,
+      (select count(*) from signals.tracker_events) as tracker_events
   `);
   res.json(rows[0]);
+});
+
+/**
+ * The labels a device may offer when marking.
+ *
+ * Two queries rather than one join, so an unpaired device is a 404 while a
+ * paired device with no labels is an empty list. "This watch is not enrolled"
+ * and "this family has not set labels up yet" are different problems and
+ * should not look identical from the watch.
+ *
+ * The family comes from core.devices, never from the caller. Row-level
+ * security is not in force yet — the API still connects as a superuser — so
+ * the family filter in the second query is the only thing scoping this result.
+ *
+ * Retired labels are excluded. A retired label must still resolve for marks
+ * that already reference it, but it must not be offered for new ones.
+ */
+app.get("/api/labels", async (req, res) => {
+  const deviceId = req.query.device_id;
+  if (!deviceId) return res.status(400).json({ error: "device_id required" });
+
+  const dev = await pool.query(
+    `select family_id from core.devices
+      where device_id = $1 and unpaired_at is null`,
+    [deviceId],
+  );
+  if (dev.rowCount === 0) {
+    return res.status(404).json({ error: "device not paired" });
+  }
+
+  const family = dev.rows[0].family_id;
+  const { rows } = await pool.query(
+    `select label_id, text, position
+       from episodes.episode_labels
+      where family_id = $1 and retired_at is null
+      order by position`,
+    [family],
+  );
+  res.json({ ok: true, family_id: family, labels: rows });
 });
 
 /**
@@ -108,6 +149,49 @@ app.post("/api/marks", async (req, res) => {
  *                       all. Filtering on the value alone would throw the wear
  *                       signal away and score off-wrist time as valid.
  */
+
+/**
+ * Wear and tracker events. They ride out with a sample batch but are not part
+ * of its sha256, so a resend can carry events the first attempt never had.
+ * Called on the normal path and on a duplicate, because the watch advances all
+ * three of its cursors on a 200 either way — anything skipped here is lost.
+ */
+async function insertSideChannels(client, b, family, uploadId, inserted) {
+  if (Array.isArray(b.wear) && b.wear.length > 0) {
+    inserted.wear_events = (
+      await client.query(
+        `insert into signals.wear_events (family_id, at, on_body, upload_id)
+         select $1, to_timestamp(a::bigint / 1000.0), o, $4
+           from unnest($2::bigint[], $3::boolean[]) as u(a, o)
+         on conflict (family_id, at) do nothing`,
+        [
+          family,
+          b.wear.map((x) => x.at),
+          b.wear.map((x) => !!x.on_body),
+          uploadId,
+        ],
+      )
+    ).rowCount;
+  }
+  if (Array.isArray(b.tracker_events) && b.tracker_events.length > 0) {
+    inserted.tracker_events = (
+      await client.query(
+        `insert into signals.tracker_events (family_id, at, tracker, state, reason)
+         select $1, to_timestamp(a::bigint / 1000.0), t, s, r
+           from unnest($2::bigint[], $3::text[], $4::text[], $5::text[]) as u(a, t, s, r)
+         on conflict do nothing`,
+        [
+          family,
+          b.tracker_events.map((x) => x.at),
+          b.tracker_events.map((x) => x.tracker),
+          b.tracker_events.map((x) => x.state),
+          b.tracker_events.map((x) => x.reason),
+        ],
+      )
+    ).rowCount;
+  }
+}
+
 app.post("/api/samples", async (req, res) => {
   const b = req.body ?? {};
   if (
@@ -147,11 +231,26 @@ app.post("/api/samples", async (req, res) => {
       [b.device_id, family, b.sha256, b.batch_start, b.batch_end],
     );
 
+    let uploadId;
     if (up.rowCount === 0) {
+      const prior = await client.query(
+        `select upload_id from signals.uploads where sha256 = $1`,
+        [b.sha256],
+      );
+      uploadId = prior.rows[0]?.upload_id ?? null;
+      const dup = {};
+      if (uploadId !== null) {
+        await insertSideChannels(client, b, family, uploadId, dup);
+      }
       await client.query("commit");
-      return res.json({ ok: true, duplicate: true, received: b.rows.length });
+      return res.json({
+        ok: true,
+        duplicate: true,
+        received: b.rows.length,
+        inserted: dup,
+      });
     }
-    const uploadId = up.rows[0].upload_id;
+    uploadId = up.rows[0].upload_id;
 
     const n = (v) => (v === undefined || v === null ? null : v);
     const i = (v) => (v === undefined || v === null ? null : Math.round(v));
@@ -231,23 +330,7 @@ app.post("/api/samples", async (req, res) => {
       )
     ).rowCount;
 
-    // Off-body sensor changes, when the watch sends any: [{at, on_body}, ...]
-    if (Array.isArray(b.wear) && b.wear.length > 0) {
-      inserted.wear_events = (
-        await client.query(
-          `insert into signals.wear_events (family_id, at, on_body, upload_id)
-         select $1, to_timestamp(a::bigint / 1000.0), o, $4
-           from unnest($2::bigint[], $3::boolean[]) as u(a, o)
-         on conflict (family_id, at) do nothing`,
-          [
-            family,
-            b.wear.map((x) => x.at),
-            b.wear.map((x) => !!x.on_body),
-            uploadId,
-          ],
-        )
-      ).rowCount;
-    }
+    await insertSideChannels(client, b, family, uploadId, inserted);
 
     // Inside the transaction, so a batch either lands with its rollup rebuilt
     // or not at all.
