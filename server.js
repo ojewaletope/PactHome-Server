@@ -153,8 +153,8 @@ app.post("/api/marks", async (req, res) => {
 /**
  * Wear and tracker events. They ride out with a sample batch but are not part
  * of its sha256, so a resend can carry events the first attempt never had.
- * Called on the normal path and on a duplicate, because the watch advances all
- * three of its cursors on a 200 either way — anything skipped here is lost.
+ * Called on the normal path and on a duplicate, because the watch advances all four of its cursors
+ *  on a 200 either way — anything skipped here is lost.
  */
 async function insertSideChannels(client, b, family, uploadId, inserted) {
   if (Array.isArray(b.wear) && b.wear.length > 0) {
@@ -186,6 +186,28 @@ async function insertSideChannels(client, b, family, uploadId, inserted) {
           b.tracker_events.map((x) => x.tracker),
           b.tracker_events.map((x) => x.state),
           b.tracker_events.map((x) => x.reason),
+        ],
+      )
+    ).rowCount;
+  }
+  if (Array.isArray(b.ibi) && b.ibi.length > 0) {
+    inserted.ibi = (
+      await client.query(
+        `with incoming as (
+           select distinct on (a, q) a, q, v, s
+             from unnest($2::bigint[], $3::int[], $4::int[], $5::int[]) as u(a, q, v, s)
+            where v between 0 and 32767
+            order by a, q
+         )
+         insert into signals.ibi (family_id, recorded_at, seq, ibi_ms, ibi_status)
+         select $1, to_timestamp(a::bigint / 1000.0), q, v, s from incoming
+         on conflict (family_id, recorded_at, seq) do nothing`,
+        [
+          family,
+          b.ibi.map((x) => x.at),
+          b.ibi.map((x) => x.seq),
+          b.ibi.map((x) => x.ibi_ms),
+          b.ibi.map((x) => (x.status === undefined ? null : x.status)),
         ],
       )
     ).rowCount;
