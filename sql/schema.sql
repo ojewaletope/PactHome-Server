@@ -189,14 +189,24 @@ CREATE TABLE signals.samples (
 );
 
 -- Every beat. A 1 Hz heart-rate reading can carry several inter-beat intervals.
+--
+-- Two times, deliberately. delivered_at is the stamp the sensor put on the
+-- whole delivery, identical for every beat in it and never recomputed.
+-- beat_at is where the forward reconstruction placed this beat inside that
+-- window. The key is built on what the device reported, so the reconstruction
+-- can be redone without touching it. It has been wrong once already.
 CREATE TABLE signals.ibi (
-  family_id   TEXT NOT NULL REFERENCES core.families,
-  recorded_at TIMESTAMPTZ NOT NULL,
-  seq         SMALLINT NOT NULL,
-  ibi_ms      SMALLINT NOT NULL,
-  ibi_status  SMALLINT,          -- SDK IBI_STATUS_LIST: 0 normal, -1 error
-  PRIMARY KEY (family_id, recorded_at, seq)
+  family_id    TEXT NOT NULL REFERENCES core.families,
+  delivered_at TIMESTAMPTZ NOT NULL,
+  seq          INTEGER NOT NULL,
+  beat_at      TIMESTAMPTZ NOT NULL,
+  ibi_ms       SMALLINT NOT NULL,
+  ibi_status   SMALLINT,          -- SDK IBI_STATUS_LIST: 0 normal, -1 error
+  PRIMARY KEY (family_id, delivered_at, seq)
 );
+
+-- Analysis orders by beat time; the key orders by delivery.
+CREATE INDEX ibi_beat_at ON signals.ibi (family_id, beat_at);
 
 -- Raw 25 Hz accelerometer, kept as compressed files. A pointer, not the data.
 CREATE TABLE signals.accel_files (

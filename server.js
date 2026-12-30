@@ -191,26 +191,39 @@ async function insertSideChannels(client, b, family, uploadId, inserted) {
     ).rowCount;
   }
   if (Array.isArray(b.ibi) && b.ibi.length > 0) {
-    inserted.ibi = (
-      await client.query(
-        `with incoming as (
-           select distinct on (a, q) a, q, v, s
-             from unnest($2::bigint[], $3::int[], $4::int[], $5::int[]) as u(a, q, v, s)
-            where v between 0 and 32767
-            order by a, q
-         )
-         insert into signals.ibi (family_id, recorded_at, seq, ibi_ms, ibi_status)
-         select $1, to_timestamp(a::bigint / 1000.0), q, v, s from incoming
-         on conflict (family_id, recorded_at, seq) do nothing`,
-        [
-          family,
-          b.ibi.map((x) => x.at),
-          b.ibi.map((x) => x.seq),
-          b.ibi.map((x) => x.ibi_ms),
-          b.ibi.map((x) => (x.status === undefined ? null : x.status)),
-        ],
-      )
-    ).rowCount;
+    // Beats written by a watch build older than delivered_at carry no delivery
+    // stamp, and that column is half the primary key now. Inserting them would
+    // fail the whole batch; dropping them quietly would lose them while the
+    // watch advanced its cursor regardless. So they are counted and reported
+    // back, which is the only way anyone finds out.
+    const stamped = b.ibi.filter((x) => Number.isFinite(x.delivered_at));
+    const unstamped = b.ibi.length - stamped.length;
+    if (unstamped > 0) inserted.ibi_no_delivery_stamp = unstamped;
+    if (stamped.length > 0) {
+      inserted.ibi = (
+        await client.query(
+          `with incoming as (
+             select distinct on (d, q) d, q, a, v, s
+               from unnest($2::bigint[], $3::int[], $4::bigint[], $5::int[], $6::int[])
+                    as u(d, q, a, v, s)
+              where v between 0 and 32767
+              order by d, q
+           )
+           insert into signals.ibi (family_id, delivered_at, seq, beat_at, ibi_ms, ibi_status)
+           select $1, to_timestamp(d::bigint / 1000.0), q,
+                  to_timestamp(a::bigint / 1000.0), v, s from incoming
+           on conflict (family_id, delivered_at, seq) do nothing`,
+          [
+            family,
+            stamped.map((x) => x.delivered_at),
+            stamped.map((x) => x.seq),
+            stamped.map((x) => x.at),
+            stamped.map((x) => x.ibi_ms),
+            stamped.map((x) => (x.status === undefined ? null : x.status)),
+          ],
+        )
+      ).rowCount;
+    }
   }
 }
 
